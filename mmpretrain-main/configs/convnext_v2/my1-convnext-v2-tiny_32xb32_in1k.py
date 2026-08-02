@@ -110,7 +110,8 @@ test_dataloader = dict(
     batch_size=64,
     collate_fn=dict(type='default_collate'),
     dataset=dict(
-        data_root='/home/hyw/dataset/chendawei/train-classification/ICPR-2014',
+        # data_root='/home/hyw/chendawei/cellpose-4.2.1.1/cellpose/segimg',
+        data_root="/home/hyw/dataset/chendawei/train-classification/ICPR-2014",
         pipeline=[
             dict(type='LoadImageFromFile'),
             dict(

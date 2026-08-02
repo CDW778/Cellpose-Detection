@@ -13,7 +13,9 @@ from tqdm import tqdm
 from scipy.spatial import KDTree
 from cellpose import models, core, io
 from mmpretrain import init_model
-from mmpretrain.apis import ImageClassificationInferencer
+
+# 方案二：手动导入变换类
+from mmpretrain.datasets.transforms import ResizeEdge, CenterCrop, PackInputs
 
 # ===================== 用户配置 =====================
 IMAGE_DIR = Path("/home/hyw/dataset/chendawei/train-classification/ICPR-2014/train-val-test/test-original-img")
@@ -41,9 +43,10 @@ EXPAND_PIXELS = 10
 
 CELLPOSE_BATCH_SIZE = 8
 
-# ---------- 置信度阈值（0~1） ----------
-# 提高此值可大幅减少 FP，但可能降低 Recall
-CONFIDENCE_THRESHOLD = 0.9   # 可尝试 0.8, 0.9
+CONFIDENCE_THRESHOLD = 0.9
+
+# ---------- 快速测试模式（限制处理图片数量） ----------
+MAX_TEST_IMAGES = 10   # 设为 None 则处理全部
 # ===================================================
 
 def get_pixel_size(image_name):
@@ -60,19 +63,21 @@ def load_cellpose_model():
     return models.CellposeModel(gpu=use_gpu, pretrained_model=CELLPOSE_WEIGHT)
 
 def load_classifier():
+    """加载模型并返回模型对象和配置"""
+    from mmengine.config import Config
+    cfg = Config.fromfile(CONFIG_FILE)
     model = init_model(CONFIG_FILE, CHECKPOINT_FILE, device=DEVICE)
-    inferencer = ImageClassificationInferencer(model)
-    return inferencer
+    model.eval()
+    return model, cfg
 
 def segment_images_batch(model_cp, image_paths):
-    """批量分割多张图像，返回掩膜列表（每个掩膜为 np.ndarray）"""
     imgs = [io.imread(p) for p in image_paths]
     masks, _, _ = model_cp.eval(imgs,
                                 batch_size=len(imgs),
                                 flow_threshold=FLOW_THRESHOLD,
                                 cellprob_threshold=CELLPROB_THRESHOLD,
                                 normalize={"tile_norm_blocksize": TILE_NORM_BLOCKSIZE})
-    return masks   # masks 是列表，每个元素是单个掩膜 ndarray
+    return masks
 
 def extract_cells_from_mask(mask, original_img_bgr, expand=EXPAND_PIXELS, min_area=MIN_CELL_AREA):
     h, w = original_img_bgr.shape[:2]
@@ -101,13 +106,44 @@ def extract_cells_from_mask(mask, original_img_bgr, expand=EXPAND_PIXELS, min_ar
         })
     return cells
 
-def classify_cells_batch(inferencer, roi_bgr_list):
+def classify_cells_batch(model, roi_bgr_list, cfg):
+    """
+    使用官方的变换类手动构建 pipeline，不依赖 Compose，
+    保证与配置文件完全一致，且无注册表问题。
+    """
     if not roi_bgr_list:
         return [], []
-    roi_rgb_list = [cv2.cvtColor(roi, cv2.COLOR_BGR2RGB) for roi in roi_bgr_list]
-    results = inferencer(roi_rgb_list)
-    preds = [res['pred_label'] for res in results]
-    confs = [res['pred_score'] for res in results]
+
+    # 从 cfg.test_pipeline 提取参数，构建变换实例
+    transforms = []
+    for t in cfg.test_pipeline:
+        t_type = t['type']
+        params = {k: v for k, v in t.items() if k != 'type'}
+        if t_type == 'ResizeEdge':
+            transforms.append(ResizeEdge(**params))
+        elif t_type == 'CenterCrop':
+            transforms.append(CenterCrop(**params))
+        elif t_type == 'PackInputs':
+            transforms.append(PackInputs(**params))
+        # 如有其他变换可在此添加
+
+    data_list = []
+    for roi_bgr in roi_bgr_list:
+        data = {'img': roi_bgr, 'img_shape': roi_bgr.shape}
+        for transform in transforms:
+            data = transform(data)
+        data_list.append(data)
+
+    # 使用模型的 data_preprocessor 批量处理（自动 to_rgb, 归一化, 转tensor）
+    batch_data = model.data_preprocessor(data_list, training=False)
+
+    with torch.no_grad():
+        with torch.cuda.amp.autocast():
+            logits = model(batch_data['inputs'], mode='tensor')
+
+    probs = torch.softmax(logits, dim=1).cpu().numpy()
+    preds = np.argmax(probs, axis=1).tolist()
+    confs = probs[:, 1].tolist()
     return preds, confs
 
 def load_ground_truth(gt_dir, image_stem):
@@ -146,7 +182,7 @@ def main():
     print("Loading Cellpose...")
     model_cp = load_cellpose_model()
     print("Loading classifier...")
-    inferencer = load_classifier()
+    model, cfg = load_classifier()
 
     image_files = list(IMAGE_DIR.glob("*" + IMAGE_EXT))
     if not image_files:
@@ -159,6 +195,12 @@ def main():
         if gts is not None:
             valid_files.append((f, gts))
     print(f"Images with GT: {len(valid_files)}")
+
+    # ========== 快速测试模式 ==========
+    if MAX_TEST_IMAGES is not None and len(valid_files) > MAX_TEST_IMAGES:
+        valid_files = valid_files[:MAX_TEST_IMAGES]
+        print(f"[快速测试模式] 只处理前 {MAX_TEST_IMAGES} 张图片")
+    # =================================
 
     total_tp = total_fp = total_fn = 0
     total_gt = 0
@@ -174,13 +216,11 @@ def main():
         masks_list = segment_images_batch(model_cp, batch_paths)
 
         for img_path, gts, mask in zip(batch_paths, batch_gts_list, masks_list):
-            # 确保 mask 是 ndarray
             if not isinstance(mask, np.ndarray):
                 mask = np.array(mask)
             img_name = img_path.name
             total_gt += len(gts)
 
-            # 检查 Cellpose 是否漏检
             for gx, gy in gts:
                 if mask[int(gy), int(gx)] == 0:
                     segmentation_miss_total += 1
@@ -194,13 +234,12 @@ def main():
 
             if cells:
                 roi_list = [cell['roi_bgr'] for cell in cells]
-                preds, confs = classify_cells_batch(inferencer, roi_list)
+                preds, confs = classify_cells_batch(model, roi_list, cfg)
             else:
                 preds, confs = [], []
 
             detections = []
             for cell, pred, conf in zip(cells, preds, confs):
-                # ---------- 使用置信度阈值 ----------
                 if pred == 1 and conf >= CONFIDENCE_THRESHOLD:
                     detections.append((cell['cx'], cell['cy']))
 
